@@ -23,6 +23,47 @@ Spacetime::Spacetime() {
     srcW_eff.resize(nx * ny, 0.0);
 }
 
+// the W term of the ADM mass, integrated over the whole loaded grid.
+//
+// the .dat files hold live cells only, no ghosts, so the stencils below rebuild
+// the missing neighbours from the parities polly imposes: W is ODD about the
+// axis r = 0 and EVEN about the equator z = 0. the grid is cell centred, so the
+// mirror of index -1 is index 0, hence W(-1-i) picking up a sign on the r side
+// and none on the z side. at the outer edges there is no symmetry to use, so
+// the index is clamped - harmless, since W ~ 1/R^2 out there makes the whole
+// integrand fall off like 1/R^5.
+//
+// the bracket is kept as the square it is rather than expanded, which holds its
+// digits near the axis, where dW/dr and W/r both tend to the same constant and
+// the difference is the O(r^2) remainder
+double Spacetime::W_mass_integrand(int i, int j) const {
+
+    // W at any index, with the axis and equator reflections filled in
+    auto W_at = [this](int ii, int jj) {
+        double sign = 1.;
+        if (ii < 0)       { ii = -1 - ii; sign = -sign; }   // odd about r = 0
+        if (jj < 0)       { jj = -1 - jj; }                 // even about z = 0
+        if (ii > nx - 1)  ii = nx - 1;
+        if (jj > ny - 1)  jj = ny - 1;
+        return sign * W[index(ii, jj)];
+    };
+
+    double x = xl + (i + 0.5) * dx;
+
+    // 2nd order central differences, the reflections standing in for the
+    // ghosts the .dat files do not carry
+    double dWdr = (W_at(i+1, j) - W_at(i-1, j)) / (2. * dx);
+    double dWdz = (W_at(i, j+1) - W_at(i, j-1)) / (2. * dy);
+
+    double a = dWdr - W_at(i, j) / x;
+
+    double pinv  = 1. / psi[index(i, j)];
+    double pinv2 = pinv * pinv;
+    double pinv4 = pinv2 * pinv2;
+
+    return pinv4 * pinv2 * pinv * (a*a + dWdz*dWdz) * x;
+}
+
 void Spacetime::hello() const {
     std::cout << "Hello from Spacetime! \n"
               << " - Grid size = " << nx << " x " << ny << "\n"
@@ -241,12 +282,13 @@ void Spacetime::fill_f_ij(const std::vector<double>& field, int i, int j) const 
 
         int ii = i - 1 + di;
 
-        if (ii < 0)       ii = -ii;       // axial symmetry: reflect across x=0
+        // cell-centred grid, x_i = (i+0.5)dx, so reflecting across x=0 maps i -> -i-1
+        if (ii < 0)       ii = -ii - 1;  // axial symmetry: reflect across x=0
         else if (ii >= nx) ii = nx - 1;  // clamp to last valid index
 
         for (int dj = 0; dj < 4; ++dj) {
             int jj = j - 1 + dj;
-            if (jj < 0)        jj = -jj;       // equatorial symmetry: reflect across y=0
+            if (jj < 0)        jj = -jj - 1;   // equatorial symmetry: reflect across y=0
             else if (jj >= ny) jj = ny - 1;    // clamp to last valid index
             f_ij[di][dj] = field[index(ii, jj)];
         }

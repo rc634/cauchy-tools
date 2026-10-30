@@ -15,6 +15,8 @@ Surface::Surface(int npoints) : num_points(npoints) {
     W.resize(npoints, 0.0);
     dpsi_dR.resize(npoints, 0.0);
     dW_dR.resize(npoints, 0.0);
+    dpsi_dQ.resize(npoints, 0.0);
+    dW_dQ.resize(npoints, 0.0);
     dfdt.resize(npoints, 0.0);
 }
 
@@ -27,6 +29,7 @@ void Surface::announce(const std::string& label) const {
 }
 
 void Surface::initialize(double f0) {
+    nullified = false;
     st = nullptr;
     for (int i = 0; i < num_points; ++i) {
         sigma[i]    = (i + 0.5) * ds;   // cell-centred angular grid
@@ -43,6 +46,7 @@ void Surface::initialize(double f0) {
 // ellipsoid: a = polar radius (height), b = equatorial radius (width)
 // f(sigma) = ab / sqrt(a^2*sin^2 + b^2*cos^2)
 void Surface::initialize(double a, double b) {
+    nullified = false;
     initialize();   // set sigma grid and flat-space field defaults
     for (int i = 0; i < num_points; ++i)
         f[i] = a * b / sqrt(a*a*sin(sigma[i])*sin(sigma[i]) + b*b*cos(sigma[i])*cos(sigma[i]));
@@ -76,11 +80,16 @@ void Surface::refresh(const Spacetime& spacetime) {
         psi[i] = spacetime.get_val_bicubic(spacetime.psi, x, y);
         W[i]   = spacetime.get_val_bicubic(spacetime.W,   x, y);
 
-        dpsi_dR[i] = cos(TH) * spacetime.get_ddy_bicubic(spacetime.psi, x, y)
-                   + sin(TH) * spacetime.get_ddx_bicubic(spacetime.psi, x, y);
+        double dpsi_dx = spacetime.get_ddx_bicubic(spacetime.psi, x, y);
+        double dpsi_dy = spacetime.get_ddy_bicubic(spacetime.psi, x, y);
+        double dW_dx   = spacetime.get_ddx_bicubic(spacetime.W,   x, y);
+        double dW_dy   = spacetime.get_ddy_bicubic(spacetime.W,   x, y);
 
-        dW_dR[i]   = cos(TH) * spacetime.get_ddy_bicubic(spacetime.W, x, y)
-                   + sin(TH) * spacetime.get_ddx_bicubic(spacetime.W, x, y);
+        dpsi_dR[i] = sin(TH) * dpsi_dx + cos(TH) * dpsi_dy;
+        dW_dR[i]   = sin(TH) * dW_dx   + cos(TH) * dW_dy;
+
+        dpsi_dQ[i] = f[i] * (cos(TH) * dpsi_dx - sin(TH) * dpsi_dy);
+        dW_dQ[i]   = f[i] * (cos(TH) * dW_dx   - sin(TH) * dW_dy);
     }
 }
 
@@ -130,11 +139,12 @@ double Surface::mass() {
 double Surface::J_H() {
     double J = 0.;
     for (int i = 0; i < num_points; ++i) {
-        J += 0.5 * (
-            f[i] * (W[i] + f[i] * dW_dR[i]) * sin(sigma[i])
-            - d(f, i) * (W[i] * cos(sigma[i]) + sin(sigma[i]) * d(W, i))
+        J += 0.25 * (
+            f[i] * sin(sigma[i]) * (f[i] * dW_dR[i] - W[i]) 
+            + d(f, i) * (W[i] * cos(sigma[i]) - sin(sigma[i]) * dW_dQ[i])
         ) * f[i] * sin(sigma[i]) * ds;
     }
+    // double because we should have integrated over 0 to pi
     return 2. * J;
 }
 
@@ -231,10 +241,77 @@ double Surface::polar_circumference() {
     return 4. * C;
 }
 
+// The polar hoop a Kerr hole of mass M and dimensionless spin chi would carry:
+// the proper length of a closed meridional loop over both poles of its horizon.
+//
+// On r = r+ the Kerr 2-metric has g_thetatheta = rho+^2 = r+^2 + a^2 cos^2 theta,
+// and r+^2 + a^2 = 2 M r+ is nothing but the horizon quadratic r+^2 - 2 M r+ + a^2 = 0
+// rearranged, so the integrand below IS rho+:
+//     rho+^2 = 2 M r+ - a^2 sin^2 theta
+// The loop runs theta 0 -> pi at fixed phi and back at phi + pi, which by the
+// reflection and axial symmetries is 4 times the pole-to-equator quarter:
+//     C = 4 int_0^{pi/2} sqrt(2 M r+ - a^2 sin^2 theta) dtheta
+// with a = chi M the spin per unit mass and r+ = M + sqrt(M^2 - a^2).
+//
+// polar_circumference() carries the same factor of 4, so the two are directly
+// comparable: equal says the surface is exactly as prolate as the Kerr hole of
+// the same mass and spin, and a measured excess says it is stretched further
+// than Kerr allows.
+//
+// Composite Simpson. The integrand is smooth and flat at both ends - the only
+// theta dependence is through sin^2, whose derivative sin(2 theta) vanishes at
+// 0 and at pi/2 - so the h^4 error term is already under roundoff within a few
+// hundred points. The default n is far past that and still costs microseconds.
+//
+// Closed form, if it is ever wanted: C = 4 sqrt(2 M r+) E(a^2 / (2 M r+)) with
+// E the complete elliptic integral of the second kind. The quadrature below
+// agrees with it to machine precision and avoids pulling in a special function.
+//
+// Returns 0 when there is no horizon to measure - a non-positive mass, or an
+// over-extremal |chi| > 1 that would make r+ complex. That is the convention
+// cout_state already uses for a nullified surface.
+double Surface::kerr_polar_hoop(double M, double chi, int n) {
+    if (M <= 0. || std::abs(chi) > 1.) return 0.;
+
+    const double a   = chi * M;                      // J / M
+    const double rp  = M + std::sqrt(M*M - a*a);     // outer horizon
+    const double c0  = 2. * M * rp;                  // = r+^2 + a^2
+    const double a2  = a * a;
+
+    if (n < 2) n = 2;
+    if (n % 2) n += 1;                               // Simpson needs an even count
+
+    const double h = 0.5 * Params::pi / n;
+
+    // rho+^2 >= 2 M r+ - a^2 >= 2 M^2 - M^2 = M^2 > 0, so the root is always
+    // real. the clamp is only there to absorb roundoff at exact extremality
+    auto rho = [&](double th) {
+        const double s = std::sin(th);
+        const double v = c0 - a2 * s * s;
+        return std::sqrt(v > 0. ? v : 0.);
+    };
+
+    double sum = rho(0.) + rho(0.5 * Params::pi);
+    for (int i = 1; i < n; ++i)
+        sum += (i % 2 ? 4. : 2.) * rho(i * h);
+
+    return 4. * sum * h / 3.;
+}
+
 // azimuthal circle at the equator (sigma=pi/2, x=f_eq)
 // dl = psi^2 * f_eq dphi, integrated over 2pi
+// the grid is cell-centred, so the last two points sit at sigma = pi/2 - ds/2 and
+// pi/2 - 3ds/2, not on the equator itself. psi^2 f is even about pi/2, so with
+// eps = ds/2 it goes like g(pi/2) + c eps^2 and the two samples give
+//   g(pi/2 - eps)  = g + c eps^2,   g(pi/2 - 3eps) = g + 9 c eps^2
+// eliminating c leaves g(pi/2) = (9 g1 - g2)/8, error O(ds^4)
 double Surface::equatorial_circumference() {
-    return 2. * Params::pi * pow(psi[num_points-1], 2) * f[num_points-1];
+    int i1 = num_points - 1;
+    int i2 = num_points - 2;
+    double g1 = pow(psi[i1], 2) * f[i1];
+    if (i2 < 0) return 2. * Params::pi * g1;
+    double g2 = pow(psi[i2], 2) * f[i2];
+    return 2. * Params::pi * (9. * g1 - g2) / 8.;
 }
 
 // integrate psi^2 dz from origin to the pole along the z-axis (x=0)
@@ -512,6 +589,42 @@ double Surface::integrate_J_enclosed_eff() {
     return 2. * total;
 }
 
+// the W term of the ADM mass over the whole grid. the integrand comes from
+// Spacetime, which owns the fields and the stencils; the measure, the 1/4 and
+// the reflection doubling are applied here, identically to the enclosed
+// version below so the only difference between them is the inside() gate
+double Surface::integrate_W_mass() {
+    if (st == nullptr) return 0.;
+    constexpr double ddx = (Params::XU - Params::XL) / Params::NX;
+    constexpr double ddy = (Params::YU - Params::YL) / Params::NY;
+    double total = 0.;
+    for (int i = 0; i < Params::NX; ++i)
+        for (int j = 0; j < Params::NY; ++j)
+            total += st->W_mass_integrand(i, j) * ddx * ddy;
+    // the 1/4 of the integral as written, then doubled for the z reflection
+    return 2. * 0.25 * total;
+}
+
+// the same integral over only the cells inside this surface, the companion to
+// integrate_src_enclosed_eff_flat. the two together are the mass the psi flux
+// through the surface reports
+double Surface::integrate_W_mass_enclosed() {
+    if (st == nullptr) return 0.;
+    constexpr double ddx = (Params::XU - Params::XL) / Params::NX;
+    constexpr double ddy = (Params::YU - Params::YL) / Params::NY;
+    double total = 0.;
+    for (int i = 0; i < Params::NX; ++i) {
+        double x = Params::XL + (i + 0.5) * ddx;
+        for (int j = 0; j < Params::NY; ++j) {
+            double y = Params::YL + (j + 0.5) * ddy;
+            if (inside(x, y))
+                total += st->W_mass_integrand(i, j) * ddx * ddy;
+        }
+    }
+    // the 1/4 of the integral as written, then doubled for the z reflection
+    return 2. * 0.25 * total;
+}
+
 double Surface::integrate_src_eff_flat() {
     if (st == nullptr) return 0.;
     constexpr double ddx = (Params::XU - Params::XL) / Params::NX;
@@ -634,14 +747,8 @@ double Surface::div_s(int i) {
     double x  = f[i] * sin(TH);
     double y  = f[i] * cos(TH);
     double q =  d(f,i) / f[i];
-    double dqdr = -q/f[i];
-    double dqdth = d2(f,i)/f[i] - q*q;
     double N    = sqrt(1. + q*q);
-    double N3   = pow(1. + q*q, 1.5);
 
-    // sqrt of 3-metric determinant: sqrt(gamma) = psi^6 R^2 sinθ
-    // kept for conventions
-    // double det3 = pow(psi[i], 6) * f[i]*f[i] * sin(TH);
 
     // spherical coordinate derivatives of psi from cylindrical spacetime data,
     // following the same pattern as refresh()
@@ -657,20 +764,20 @@ double Surface::div_s(int i) {
     double s_r = pow(psi[i],-2)/sqrt(1+q*q);
     double s_th = - (q / f[i]) * s_r;
 
+    // sqrt of 3-metric determinant: sqrt(gamma) = psi^6 R^2 sinθ
+    // kept for conventions
+    // double det3 = pow(psi[i], 6) * f[i]*f[i] * sin(TH);
     // s^i d_i ln(det3)
     double s_grad_ln_det3 = s_r * (6. * dpsi_dr / psi[i] + 2. / f[i]);
     s_grad_ln_det3 += s_th * (6. * dpsi_dth / psi[i] + cos(TH)/sin(TH) );
 
-    // now calculate the partial_i s^i part
-    // ∂_R s^R = -2ψ⁻³ ∂_R ψ / N  +  ψ⁻² q² / (f N³)
-    double d_r_s_r  = - 2.*dpsi_dr * pow(psi[i],-3) / N
-                      - pow(psi[i],-2) * q * dqdr / N3;
-    // ∂_θ s^θ = 2ψ⁻³ ∂_θψ q/(fN)  -  ψ⁻² f''/(f²N³)
-    double d_th_s_th = 2.*pow(psi[i],-3) * dpsi_dth * q / (f[i] * N)
-                       - pow(psi[i],-2) * dqdth / (f[i] * N )
-                       + pow(psi[i],-2) * q * q * (f[i] + d2(f,i)) / (f[i]*f[i] * N3);
-    // combine the two pieces
-    double div_s_flat = d_r_s_r + d_th_s_th;
+    // now calculate the partial_i s^i part, both pieces combined:
+    // ∂_R s^R + ∂_θ s^θ = ψ⁻²/N [ (2/ψ)(q ∂_θψ/f - ∂_Rψ) + (q²/f - f''/f²)/N² ]
+    // the two must be taken with the SAME extension of s off the surface,
+    // which is what the old split version got wrong
+    double div_s_flat = pow(psi[i],-2) / N
+                      * ( 2. / psi[i] * (q * dpsi_dth / f[i] - dpsi_dr)
+                        + (q*q / f[i] - d2(f,i) / (f[i]*f[i])) / (N*N) );
 
     return div_s_flat + s_grad_ln_det3;
 }
@@ -790,6 +897,51 @@ void Surface::moi_vol() {
     std::cout << std::defaultfloat;
 }
 
+// double the angular resolution and interpolate f onto the new cell-centred grid
+// the new end points fall a quarter cell outside the old ones, so the even-reflection
+// ghosts f[-1] = f[0] and f[N] = f[N-1] are used there rather than extrapolating
+void Surface::mutate() {
+    int    N_old  = num_points;
+    double ds_old = ds;
+    std::vector<double> f_old = f;
+
+    int    N_new  = 2 * N_old;
+    double ds_new = 0.5 * ds_old;
+
+    // ghosted accessor: f is even about sigma = 0 and sigma = pi/2
+    auto f_at = [&](int k) {
+        if (k < 0)       return f_old[0];
+        if (k >= N_old)  return f_old[N_old - 1];
+        return f_old[k];
+    };
+
+    sigma.resize(N_new);
+    f.resize(N_new);
+    for (int i = 0; i < N_new; ++i) {
+        double s = (i + 0.5) * ds_new;
+        sigma[i] = s;
+        // cell-centred old grid: s = (j+0.5)*ds_old  =>  j = s/ds_old - 0.5
+        double j  = s / ds_old - 0.5;
+        int    j0 = static_cast<int>(std::floor(j));
+        double t  = j - j0;
+        f[i] = (1.0 - t) * f_at(j0) + t * f_at(j0 + 1);
+    }
+
+    psi.resize(N_new,     0.0);
+    W.resize(N_new,       0.0);
+    dpsi_dR.resize(N_new, 0.0);
+    dW_dR.resize(N_new,   0.0);
+    dpsi_dQ.resize(N_new, 0.0);
+    dW_dQ.resize(N_new,   0.0);
+    dfdt.resize(N_new,    0.0);
+
+    num_points = N_new;
+    ds         = ds_new;
+    dt         = Params::CFL * ds_new * ds_new;   // dt ~ ds^2 for stability
+
+    if (st != nullptr) refresh(*st);
+}
+
 void Surface::smooth_edges(int hw) {
     std::vector<double> fc = f;   // read from copy so points don't contaminate each other
 
@@ -806,6 +958,16 @@ void Surface::smooth_edges(int hw) {
         double avg = (fc[i - 1] + fc[i] + fc[ip]) / 3.0;
         f[i] = (1.0 - w) * fc[i] + w * avg;
     }
+}
+
+// zero every radius. called when a search found no horizon, so the printout
+// and the saved surface read as clean zeros rather than collapse debris
+void Surface::nullify() {
+    for (int i = 0; i < num_points; ++i) {
+        f[i]    = 0.;
+        dfdt[i] = 0.;
+    }
+    nullified = true;
 }
 
 void Surface::smooth(int hw) {
@@ -831,53 +993,75 @@ void Surface::save(const std::string& filename) {
 }
 
 void Surface::cout_state() {
+    // a nullified surface has no horizon, so several of the quantities below
+    // are 0/0. report those as zero rather than letting nan through
+    auto Z = [&](double v) { return nullified ? 0. : v; };
+
     //std::cout << std::scientific << std::setprecision(Params::cout_precision);
     // std::cout << std::setprecision(Params::cout_precision);
     // std::cout << "\n* ============ 2-Surface ============== *\n";
     std::cout << "\n* ========== Surface Geometry ========== *\n";
-    std::cout << "| Area               = " << area() << "\n";
-    std::cout << "| Polar circ         = " << polar_circumference() << "\n";
-    std::cout << "| Equatorial circ    = " << equatorial_circumference() << "\n";
-    std::cout << "| Ramanujan ecc      = " << ramanujan_eccentricity() << "\n";
+    std::cout << "| Area               = " << Z(area()) << "\n";
+    std::cout << "| Polar circ         = " << Z(polar_circumference()) << "\n";
+    std::cout << "| Equatorial circ    = " << Z(equatorial_circumference()) << "\n";
+    std::cout << "| Ramanujan ecc      = " << Z(ramanujan_eccentricity()) << "\n";
     std::cout << "|\n* =========== Curvatures ============== *\n";
-    std::cout << "| Mean Div s         = " << K0() << "\n";
-    std::cout << "| Mean 2-Ricci       = " << Ricci_mean() << "\n";
-    std::cout << "| Ricci Deviation    = " << K2() << "\n";
-    std::cout << "| RY20               = " << RY20() << "\n";
-    std::cout << "| Ricci ecc          = " << Ricci_ecc() << "\n";
+    std::cout << "| Mean Div s         = " << Z(K0()) << "\n";
+    std::cout << "| Mean 2-Ricci       = " << Z(Ricci_mean()) << "\n";
+    std::cout << "| Ricci Deviation    = " << Z(K2()) << "\n";
+    std::cout << "| RY20               = " << Z(RY20()) << "\n";
+    std::cout << "| Ricci ecc          = " << Z(Ricci_ecc()) << "\n";
+    // the horizon's energy budget, each line built from the one above it:
+    //   Hawking / irreducible   M_H = sqrt(A / 16 pi)            mass_irr()
+    //   angular momentum        J   = the J_H surface integral   J_H()
+    //   Christodoulou total     M_T = sqrt(M_H^2 + J^2/4M_H^2)   mass()
+    //   dimensionless spin      J / M_T^2                        chi_H()
+    // M_T is the one to compare against the ADM mass - it is the full mass of
+    // the hole, rotational energy included, and must not exceed it
     std::cout << "|\n* ============= Physics =============== *\n";
-    std::cout << "| Hawking Mass       = " << mass_irr() << "\n";
-    std::cout << "| Dimensionless Spin = " << chi_H() << "\n";
-    std::cout << "| Psi Avg            = " << psi_avg() << "\n";
-    std::cout << "| 2R<psi-1>          = " << 2. * coord_r() * (psi_avg() - 1.) << "\n";
-    std::cout << "| ADM Mass (dpsi/dR) = " << mass_ADM() << "\n";
-    std::cout << "|\n* ========= Internal Geometry ========= *\n";
-    std::cout << "| Height             = " << proper_height() << "\n";
-    std::cout << "| Width              = " << proper_width() << "\n";
-    std::cout << "| Eccentricity       = " << eccentricity() << "\n";
-    std::cout << "| Volume             = " << V() << "\n";
+    std::cout << "| Hawking Mass       = " << Z(mass_irr()) << "\n";
+    std::cout << "| Angular Momentum J = " << Z(J_H()) << "\n";
+    std::cout << "| Total Mass         = " << Z(mass()) << "\n";
+    std::cout << "| Dimensionless Spin = " << Z(chi_H()) << "\n";
+    // std::cout << "|\n* ========= Internal Geometry ========= *\n";
+    // std::cout << "| Height             = " << proper_height() << "\n";
+    // std::cout << "| Width              = " << proper_width() << "\n";
+    // std::cout << "| Eccentricity       = " << eccentricity() << "\n";
+    // std::cout << "| Volume             = " << V() << "\n";
     std::cout << "|\n* =========== Coord Stuff ============= *\n";
-    std::cout << "| PA Radius          = " << r() << "\n";
-    std::cout << "| Coord Radius Avg   = " << coord_r() << "\n";
-    std::cout << "| Coord Eccentricity = " << coord_eccentricity() << "\n";
-    std::cout << "|\n* ========== Matter Source ============ *\n";
-    std::cout << "| Total Mass         = " << integrate_src() << "\n";
-    std::cout << "| Mass Contained     = " << integrate_src_enclosed() << "\n";
-    std::cout << "| Total AngMom       = " << integrate_J() << "\n";
-    std::cout << "| Contained AngMom   = " << integrate_J_enclosed() << "\n";
-    std::cout << "|\n* ======== Flat Source Integrals ======= *\n";
-    std::cout << "| Total Mass (flat)  = " << integrate_src_flat() << "\n";
-    std::cout << "| Mass Cont  (flat)  = " << integrate_src_enclosed_flat() << "\n";
-    std::cout << "| Total J    (flat)  = " << integrate_J_flat() << "\n";
-    std::cout << "| Contained J(flat)  = " << integrate_J_enclosed_flat() << "\n";
-    std::cout << "|\n* ======== Effective Source ============ *\n";
-    std::cout << "| Total Mass (eff)   = " << integrate_src_eff() << "\n";
-    std::cout << "| Mass Cont  (eff)   = " << integrate_src_enclosed_eff() << "\n";
-    std::cout << "| Total J    (eff)   = " << integrate_J_eff() << "\n";
-    std::cout << "| Contained J(eff)   = " << integrate_J_enclosed_eff() << "\n";
-    std::cout << "|\n* ====== Flat Effective Source ========= *\n";
-    std::cout << "| Total Mass (eff,f) = " << integrate_src_eff_flat() << "\n";
-    std::cout << "| Mass Cont  (eff,f) = " << integrate_src_enclosed_eff_flat() << "\n";
+    std::cout << "| PA Radius          = " << Z(r()) << "\n";
+    std::cout << "| Coord Radius Avg   = " << Z(coord_r()) << "\n";
+    std::cout << "| Coord Eccentricity = " << Z(coord_eccentricity()) << "\n";
+    // std::cout << "|\n* ========== Matter Source ============ *\n";
+    // std::cout << "| Total Mass         = " << integrate_src() << "\n";
+    // std::cout << "| Mass Contained     = " << integrate_src_enclosed() << "\n";
+    // std::cout << "| Total AngMom       = " << integrate_J() << "\n";
+    // std::cout << "| Contained AngMom   = " << integrate_J_enclosed() << "\n";
+    // std::cout << "|\n* ======== Flat Source Integrals ======= *\n";
+    // std::cout << "| Total Mass (flat)  = " << integrate_src_flat() << "\n";
+    // std::cout << "| Mass Cont  (flat)  = " << integrate_src_enclosed_flat() << "\n";
+    // std::cout << "| Total J    (flat)  = " << integrate_J_flat() << "\n";
+    // std::cout << "| Contained J(flat)  = " << integrate_J_enclosed_flat() << "\n";
+    // std::cout << "|\n* ======== Effective Source ============ *\n";
+    // std::cout << "| Total Mass (eff)   = " << integrate_src_eff() << "\n";
+    // std::cout << "| Mass Cont  (eff)   = " << integrate_src_enclosed_eff() << "\n";
+    // std::cout << "| Total J    (eff)   = " << integrate_J_eff() << "\n";
+    // std::cout << "| Contained J(eff)   = " << integrate_J_enclosed_eff() << "\n";
+    // both terms of the ADM mass, each over the whole grid and again over only
+    // what this surface encloses. the matter term has compact support so its
+    // contained value all but saturates; the W term does not, so the gap
+    // between its total and contained value is rotational energy outside
+    double m_rho_tot = integrate_src_eff_flat();
+    double m_rho_in  = integrate_src_enclosed_eff_flat();
+    double m_W_tot   = integrate_W_mass();
+    double m_W_in    = integrate_W_mass_enclosed();
+    std::cout << "|\n* ====== Matter Integrals ========= *\n";
+    std::cout << "| Total Mass (eff,f) = " << m_rho_tot << "\n";
+    std::cout << "| Total Mass (W)     = " << m_W_tot << "\n";
+    std::cout << "| Total Mass (ADM)   = " << m_rho_tot + m_W_tot << "\n";
+    std::cout << "| Mass Cont  (eff,f) = " << m_rho_in << "\n";
+    std::cout << "| Mass Cont  (W)     = " << m_W_in << "\n";
+    std::cout << "| Mass Cont  (ADM)   = " << m_rho_in + m_W_in << "\n";
     std::cout << "| Total J    (eff,f) = " << integrate_J_eff_flat() << "\n";
     std::cout << "| Contained J(eff,f) = " << integrate_J_enclosed_eff_flat() << "\n";
     std::cout << "* ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ *\n";

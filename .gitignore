@@ -1,0 +1,14 @@
+# build products
+ahfinder
+build/
+
+# finder output (regenerate with ahfinder / AH_batch.sh)
+data/
+backup_data/
+series_data/
+
+# generated figures
+*.png
+*.pdf
+
+.DS_Store

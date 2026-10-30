@@ -4,6 +4,14 @@
 
 class Spacetime;
 
+// outcome of one relaxation pass of a horizon solver
+//  CONVERGED  - the residual fell below the solver's tolerance
+//  MAX_ITERS  - ran out of iterations short of tolerance. the surface is still
+//               a legitimate shape, so the solve carries on regardless
+//  NO_HORIZON - the radius left [m_r_min, m_r_max] or went nan. the surface
+//               has collapsed or run away and there is nothing left to find
+enum class PassResult { CONVERGED, MAX_ITERS, NO_HORIZON };
+
 class Surface {
 public:
     int num_points;
@@ -13,12 +21,18 @@ public:
     std::vector<double> f;        // spherical radius at each sigma
     std::vector<double> psi;
     std::vector<double> W;
-    std::vector<double> dpsi_dR;  // spherical radial derivative
-    std::vector<double> dW_dR;    // spherical radial derivative
+    std::vector<double> dpsi_dR;  // spherical radial derivative d/dR
+    std::vector<double> dW_dR;    // spherical radial derivative d/dR
+    std::vector<double> dpsi_dQ;  // spherical angular derivative d/dθ at fixed R
+    std::vector<double> dW_dQ;    // spherical angular derivative d/dθ at fixed R
     std::vector<double> dfdt;
 
     const Spacetime* st = nullptr;  // set by refresh(); null in flat-space mode
     std::string save_path = "data";
+
+    // set by nullify(), cleared by initialize(). when true the search found no
+    // horizon and the surface-derived quantities are meaningless
+    bool nullified = false;
 
     Surface(int npoints);
 
@@ -57,6 +71,14 @@ public:
 
     double polar_circumference();
     double equatorial_circumference();
+
+    // the polar hoop a Kerr hole of total (Christodoulou) mass M and
+    // dimensionless spin chi = J/M^2 would have. pure quadrature, nothing to do
+    // with this surface's own data - call it as
+    //   Surface::kerr_polar_hoop(S.mass(), S.chi_H())
+    // to ask what Kerr would give for the hole S actually found, and compare
+    // against S.polar_circumference(), which carries the same factor of 4
+    static double kerr_polar_hoop(double M, double chi, int n = 20000);
     double proper_height();   // integrates psi^2 dz if spacetime set, else returns f[0]
     double proper_width();    // integrates psi^2 dx if spacetime set, else returns f[end]
     double ramanujan_eccentricity(); // eccentricity from Ramanujan perimeter inversion
@@ -89,6 +111,12 @@ public:
     double integrate_J_eff_flat();             // integral of src_eff * srcW_eff * x^2 * dV_flat over full grid
     double integrate_J_enclosed_eff_flat();    // integral of src_eff * srcW_eff * x^2 * dV_flat only inside the surface
 
+    // the W term of the ADM mass. the total is the whole grid; the enclosed
+    // version only the cells inside this surface, which by the same Gauss
+    // argument is what the psi flux through it measures
+    double integrate_W_mass();
+    double integrate_W_mass_enclosed();
+
     // 2-metric theta theta
     double A(int i);
     double Ap(int i);   // dA/dσ
@@ -112,6 +140,9 @@ public:
     void moi_surf(); // moment of inertia: surface integral of (psi^2 f sin sigma)^2 dA
     void moi_vol();  // moment of inertia: volume integral of (psi^2 x)^2 dV
 
+    void mutate();                  // double the resolution, interpolate f onto the finer grid, then refresh
+
+    void nullify();                 // zero every radius, for a search that found no horizon
     void smooth(int hw = 5);        // moving-average smooth of f, then refresh
     void smooth_edges(int hw = 5);  // tapered 3-point smooth near pole and equator only
 

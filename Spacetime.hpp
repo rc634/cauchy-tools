@@ -47,6 +47,14 @@ public:
     // BH or perturbed BH to test code convergence
     void set_data_BH();
 
+    // the integrand of the extrinsic curvature term of the ADM mass,
+    //   M = 2 pi int dr dz r rho + (1/4) int dr dz r psi^-7
+    //                                [ (dW/dr - W/r)^2 + (dW/dz)^2 ]
+    // at one cell: psi^-7 Q r, everything bar the dr dz and the 1/4. the
+    // stencils live here, in the one place that owns the fields; Surface does
+    // the integrating, globally and over its own interior
+    double W_mass_integrand(int i, int j) const;
+
     void hello() const;
 
 private:
