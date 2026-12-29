@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <cmath>
 #include <algorithm>
+#include <fstream>
 
 HoopFinder::HoopFinder(int npoints, const Spacetime& spacetime)
     : m_equatorial(npoints), m_meridional(npoints), m_frankenstein(npoints),
@@ -531,4 +532,180 @@ void HoopFinder::hello() const {
     std::cout << "Hello from HoopFinder!\n"
               << " - Equatorial surface points = " << m_equatorial.num_points << "\n"
               << " - Meridional surface points = " << m_meridional.num_points << "\n";
+}
+
+// the smallest hoop around a found horizon in each orientation, for n orientations, each over
+// 4 pi M_H. a hoop is pinned at two points: the equator at phi = 0 and the top at phi = pi/2,
+// latitude lam (lam = 0 the equator ... pi/2 the pole, i.e. the meridian). by the reflections in
+// the meridian phi = pi/2 and through the equator, four copies of the shortest arc between those
+// two points close it: smooth through the equator, with a corner at the top unless the arc
+// happens to arrive there along phi (then the hoop is a closed geodesic). the shortest arc is a
+// geodesic, found by shooting from the equator and bisecting its inclination chi until it lands
+// at lam. for comparison:
+//  - plane: the horizon cut by the coordinate plane through the origin inclined at lam, which
+//    tops out at the same point but is not a geodesic, so never shorter
+// kink is the arc's angle to phi at the top: > 0 still climbing there, < 0 it went higher first
+// f and psi on the horizon are even about the axis and the equator, so a cosine series in
+// 2 sigma through the cell-centred points interpolates them and their derivatives spectrally
+// the 2-metric is E dsigma^2 + G dphi^2, E = psi^4 (f^2 + f'^2), G = psi^4 f^2 sin^2 sigma
+double HoopFinder::inclined_hoops(Surface& horizon, int n) {
+    if (horizon.nullified) return 0.;
+    horizon.refresh(*m_st);
+    const int N = horizon.num_points;
+    const double pi = Params::pi;
+
+    // DCT-II of f and psi: g(sigma) = sum_k c_k cos(2 k sigma) through every sample
+    std::vector<double> cf(N, 0.), cp(N, 0.);
+    for (int k = 0; k < N; ++k) {
+        for (int i = 0; i < N; ++i) {
+            double c = cos(2. * k * horizon.sigma[i]);
+            cf[k] += horizon.f[i] * c;
+            cp[k] += horizon.psi[i] * c;
+        }
+        cf[k] *= (k ? 2. : 1.) / N;
+        cp[k] *= (k ? 2. : 1.) / N;
+    }
+
+    // f, f', f'', psi, psi' at sigma, cos(2 k s) and sin(2 k s) by recurrence
+    auto series = [&](double s, double& F, double& F1, double& F2, double& P, double& P1) {
+        double c1 = cos(2. * s), s1 = sin(2. * s), ck = 1., sk = 0.;
+        F = F1 = F2 = P = P1 = 0.;
+        for (int k = 0; k < N; ++k) {
+            F  += cf[k] * ck;
+            F1 -= 2. * k * cf[k] * sk;
+            F2 -= 4. * k * k * cf[k] * ck;
+            P  += cp[k] * ck;
+            P1 -= 2. * k * cp[k] * sk;
+            double t = ck * c1 - sk * s1;
+            sk = sk * c1 + ck * s1;
+            ck = t;
+        }
+    };
+
+    // E, G and their sigma derivatives
+    auto metric = [&](double s, double& E, double& G, double& E1, double& G1) {
+        double F, F1, F2, P, P1;
+        series(s, F, F1, F2, P, P1);
+        double P3 = P * P * P, P4 = P3 * P, sn = sin(s), cs = cos(s);
+        E  = P4 * (F*F + F1*F1);
+        G  = P4 * F*F * sn*sn;
+        E1 = 4. * P3 * P1 * (F*F + F1*F1) + 2. * P4 * F1 * (F + F2);
+        G1 = 4. * P3 * P1 * F*F * sn*sn + 2. * P4 * F * sn * (F1 * sn + F * cs);
+    };
+
+    // the plane hoop, 4 x the quarter with cos(sigma) = sin(al) sin(t), t in [0, pi/2]
+    auto plane = [&](double al) {
+        const int M = 4096;
+        double L = 0.;
+        for (int j = 0; j < M; ++j) {
+            double t = (j + 0.5) * 0.5 * pi / M;
+            double s = acos(sin(al) * sin(t));
+            double st = -sin(al) * cos(t) / std::max(sin(s), 1e-300);
+            double F, F1, F2, P, P1;
+            series(s, F, F1, F2, P, P1);
+            L += P * P * sqrt(F*F + F1*F1 * st*st);
+        }
+        return 4. * L * 0.5 * pi / M;
+    };
+
+    double MH = horizon.mass_irr(), C_H = 4. * pi * MH;
+
+    // the arc: RK4 in proper length for (sigma, phi, sigma'), with phi' = c / G from Clairaut's
+    // integral c = sqrt(G) cos(chi) and sigma'' from the geodesic equation, from the equator at
+    // inclination chi to phi = pi/2. the last step is resized to land on it. returns the hoop,
+    // four arcs
+    auto geodesic = [&](double chi, double& lat, double& kink) {
+        double E, G, E1, G1;
+        metric(0.5 * pi, E, G, E1, G1);
+        const double c = sqrt(G) * cos(chi), h = 2e-4 * C_H;
+        auto rhs = [&](const double* y, double* k) {
+            metric(y[0], E, G, E1, G1);
+            double ph = c / G;
+            k[0] = y[2];
+            k[1] = ph;
+            k[2] = (G1 * ph * ph - E1 * y[2] * y[2]) / (2. * E);
+        };
+        auto step = [&](const double* y, double hh, double* yn) {
+            double k1[3], k2[3], k3[3], k4[3], t[3];
+            rhs(y, k1);
+            for (int i = 0; i < 3; ++i) t[i] = y[i] + 0.5 * hh * k1[i];
+            rhs(t, k2);
+            for (int i = 0; i < 3; ++i) t[i] = y[i] + 0.5 * hh * k2[i];
+            rhs(t, k3);
+            for (int i = 0; i < 3; ++i) t[i] = y[i] + hh * k3[i];
+            rhs(t, k4);
+            for (int i = 0; i < 3; ++i) yn[i] = y[i] + hh / 6. * (k1[i] + 2.*k2[i] + 2.*k3[i] + k4[i]);
+        };
+        double y[3] = {0.5 * pi, 0., -sin(chi) / sqrt(E)}, yn[3], s = 0.;
+        while (s < 50. * C_H) {
+            step(y, h, yn);
+            if (yn[1] >= 0.5 * pi) {                      // crossed phi = pi/2: land on it
+                double hh = h * (0.5 * pi - y[1]) / (yn[1] - y[1]);
+                for (int it = 0; it < 3; ++it) {
+                    step(y, hh, yn);
+                    metric(yn[0], E, G, E1, G1);
+                    hh += (0.5 * pi - yn[1]) * G / c;
+                }
+                step(y, hh, yn);
+                metric(yn[0], E, G, E1, G1);
+                lat  = 0.5 * pi - yn[0];
+                kink = asin(std::max(-1., std::min(1., -sqrt(E) * yn[2])));
+                return 4. * (s + hh);
+            }
+            for (int i = 0; i < 3; ++i) y[i] = yn[i];
+            s += h;
+        }
+        lat = kink = NAN;
+        return lat;
+    };
+
+    // the smallest hoop topping out at latitude lam: the landing latitude grows with chi, so bisect
+    auto hoop = [&](double lam, double& chi, double& kink) {
+        double lo = 0., hi = 0.5 * pi, C = 0., lat;
+        for (int it = 0; it < 40; ++it) {
+            chi = 0.5 * (lo + hi);
+            C = geodesic(chi, lat, kink);
+            (lat < lam ? lo : hi) = chi;
+        }
+        return C;
+    };
+
+    std::ofstream out(save_path + "/inclined_hoops.dat");
+    out << std::scientific << std::setprecision(Params::save_precision);
+    out << "# M_H = " << MH << ", 4 pi M_H = " << C_H << "\n"
+        << "# lam  z_top  C_plane  Rt_plane  C_hoop  Rt_hoop  chi  kink  C_par  Rt_par\n";
+    std::cout << "\n* ========== Inclined Hoops =========== *\n"
+              << "| lam(deg)  z_top   Rt_plane   Rt_hoop  chi(deg)  kink(deg)  Rt_par\n";
+    double best = 0., lam_best = 0.;
+    for (int j = 0; j < n; ++j) {
+        double lam = 0.5 * pi * j / std::max(n - 1, 1);
+        double F, F1, F2, P, P1;
+        series(0.5 * pi - lam, F, F1, F2, P, P1);
+        double z = F * sin(lam), Cp = plane(lam), chi = 0.5 * pi, kink = 0.;
+        // lam = pi/2 is the meridian through the pole, C_P, which the shooting cannot reach
+        double Ch = (j == n - 1) ? Cp : hoop(lam, chi, kink);
+        double Cz = 2. * pi * P * P * F * cos(lam);   // the parallel z = z_top, horizontal hoop
+        out << lam << "  " << z << "  " << Cp << "  " << Cp / C_H << "  " << Ch << "  " << Ch / C_H
+            << "  " << chi << "  " << kink << "  " << Cz << "  " << Cz / C_H << "\n";
+        std::cout << "| " << std::fixed << std::setprecision(4) << std::setw(8) << lam * 180. / pi
+                  << std::setw(8) << z << std::setw(11) << Cp / C_H << std::setw(10) << Ch / C_H
+                  << std::setw(10) << chi * 180. / pi << std::setw(11) << kink * 180. / pi
+                  << std::setw(9) << Cz / C_H << "\n" << std::defaultfloat;
+        if (Ch > best) { best = Ch; lam_best = lam; }
+    }
+    // the widest parallel: the smallest horizontal hoop that can be slipped over the horizon
+    m_Rt_girth = 0.;
+    double lam_girth = 0.;
+    for (int j = 0; j <= 4000; ++j) {
+        double lam = 0.5 * pi * j / 4000., F, F1, F2, P, P1;
+        series(0.5 * pi - lam, F, F1, F2, P, P1);
+        double Rt = 2. * pi * P * P * F * cos(lam) / C_H;
+        if (Rt > m_Rt_girth) { m_Rt_girth = Rt; lam_girth = lam; }
+    }
+    std::cout << "| max over orientations of the smallest hoop: Rt = " << best / C_H
+              << " at lam = " << lam_best * 180. / pi << " deg\n"
+              << "| widest parallel (horizontal girth):     Rt = " << m_Rt_girth
+              << " at lam = " << lam_girth * 180. / pi << " deg\n"
+              << "* ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ *\n";
+    return best / C_H;
 }

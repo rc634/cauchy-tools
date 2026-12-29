@@ -87,6 +87,12 @@ public:
     std::string save_path = "data";
     void save(const std::string& filename);
 
+    // the smallest hoop around a found horizon through the equator, topping out at n latitudes
+    // from 0 (the equator) to pi/2 (the pole), over 4 pi M_H. writes inclined_hoops.dat, see the .cpp,
+    // and returns the largest of them: Rt in the worst direction
+    double inclined_hoops(Surface& horizon, int n = 32);
+    double m_Rt_girth = 0.;   // widest parallel over 4 pi M_H, set by inclined_hoops
+
     // main run func
     void run();
 

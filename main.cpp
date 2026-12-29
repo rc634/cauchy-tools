@@ -189,6 +189,7 @@ int main(int argc, char* argv[]) {
     // Hoop conjecture summary, last so it can quote the horizon the chaser
     // found alongside the hoops the finder relaxed earlier
     hoop.cout_hoop_conjecture(chaser);
+    hoop.inclined_hoops(chaser);
 
     ///////////////////////////
     // Close Program
